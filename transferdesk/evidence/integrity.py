@@ -46,8 +46,15 @@ def check_stage(cx, trip):
         if fact["new_version"] > trip["version"]:
             return issue("future_receipt", trip["code"])
         ceremony = cx.execute("SELECT * FROM ceremonies WHERE code=?", (fact["ceremony"],)).fetchone()
+        if fact["source"] == "offline":
+            grant = cx.execute(
+                "SELECT * FROM offline_grants WHERE code=?", (fact["offline_grant"],),
+            ).fetchone()
+            version_ok = bool(grant and ceremony and ceremony["trip_version"] == grant["trip_version"])
+        else:
+            version_ok = bool(ceremony and ceremony["trip_version"] == fact["old_version"])
         if (not ceremony or ceremony["state"] != "completed" or ceremony["trip"] != trip["code"]
-                or ceremony["plan"] != fact["plan"] or ceremony["trip_version"] != fact["old_version"]
+                or ceremony["plan"] != fact["plan"] or not version_ok
                 or ceremony["starter"] != fact["first_worker"] or ceremony["counterpart"] != fact["second_worker"]):
             return issue("receipt_stamp", trip["code"])
         expected_org, expected_worker = goal, fact["second_worker"]
@@ -57,15 +64,70 @@ def check_stage(cx, trip):
     return None
 
 
+def check_offline(cx):
+    """核对离线登记、双边声明、裁决案件与最终回执的一致性。"""
+    grants = cx.execute("SELECT * FROM offline_grants ORDER BY code").fetchall()
+    for grant in grants:
+        case = cx.execute("SELECT * FROM offline_cases WHERE grant=?", (grant["code"],)).fetchone()
+        if case is None:
+            return issue("offline_case_missing", grant["code"])
+        sides = {row["side"] for row in cx.execute(
+            "SELECT side FROM offline_statements WHERE grant=?", (grant["code"],),
+        )}
+        if case["state"] == "accepted":
+            if len(sides) != 2 or case["receipt_seq"] is None:
+                return issue("offline_accepted_without_evidence", grant["code"])
+            receipt = cx.execute(
+                "SELECT * FROM custody_receipts WHERE seq=?", (case["receipt_seq"],),
+            ).fetchone()
+            if (receipt is None or receipt["source"] != "offline"
+                    or receipt["offline_grant"] != grant["code"]
+                    or receipt["ceremony"] != grant["code"]
+                    or receipt["site_at"] is None or receipt["site_at"] != case["site_at"]):
+                return issue("offline_receipt_mismatch", grant["code"])
+            for side, prefix in (("first", "first"), ("second", "second")):
+                for field in ("worker", "badge", "certificate"):
+                    column = f"{prefix}_{field}"
+                    receipt_column = f"{prefix}_{field}"
+                    if receipt[receipt_column] != grant[column]:
+                        return issue("offline_receipt_identity", grant["code"])
+            if grant["state"] != "consumed":
+                return issue("offline_grant_not_consumed", grant["code"])
+        elif case["state"] in {"awaiting", "review"}:
+            if case["receipt_seq"] is not None:
+                return issue("offline_pending_with_receipt", grant["code"])
+            if case["state"] == "review" and not case["reason"]:
+                return issue("offline_review_without_reason", grant["code"])
+        else:
+            return issue("offline_case_state", grant["code"])
+    for receipt in cx.execute("SELECT * FROM custody_receipts WHERE source='offline'"):
+        grant = cx.execute(
+            "SELECT code FROM offline_grants WHERE code=?", (receipt["offline_grant"],),
+        ).fetchone()
+        if grant is None:
+            return issue("offline_receipt_without_grant", receipt["trip"])
+        duplicate = cx.execute(
+            "SELECT count(*) FROM custody_receipts WHERE trip=? AND stage=? AND source='offline'",
+            (receipt["trip"], receipt["stage"]),
+        ).fetchone()[0]
+        if duplicate != 1:
+            return issue("offline_receipt_duplicate", receipt["trip"])
+    return None
+
+
 def inspect(cx):
     chain = ledger.inspect(cx)
     sqlite_result = cx.execute("PRAGMA integrity_check(1)").fetchone()[0]
     related = cx.execute("PRAGMA foreign_key_check").fetchone()
     counts = {
         table: cx.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        for table in ("employers", "workers", "trips", "plans", "custody_receipts")
+        for table in ("employers", "workers", "trips", "plans", "custody_receipts",
+                      "offline_grants", "offline_cases")
     }
     problems = []
+    offline_problem = check_offline(cx)
+    if offline_problem is not None:
+        problems.append(offline_problem)
     for trip in cx.execute("SELECT * FROM trips ORDER BY code"):
         for check in (check_plan, check_stage, check_receipt_evidence):
             result = check(cx, trip)

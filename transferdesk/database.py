@@ -6,7 +6,7 @@ import sqlite3
 
 from .contract import Fault
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE employers(
     code TEXT PRIMARY KEY,
@@ -163,6 +163,9 @@ CREATE TABLE custody_receipts(
     old_version INTEGER NOT NULL,
     new_version INTEGER NOT NULL,
     transferred_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'online',
+    site_at INTEGER,
+    offline_grant TEXT,
     UNIQUE(trip,stage)
 );
 CREATE INDEX custody_receipt_trip_idx ON custody_receipts(trip,seq);
@@ -199,7 +202,127 @@ CREATE TABLE actions(
     decided_at INTEGER NOT NULL,
     PRIMARY KEY(worker,identifier)
 );
+CREATE TABLE offline_grants(
+    code TEXT PRIMARY KEY,
+    trip TEXT NOT NULL REFERENCES trips(code),
+    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival')),
+    plan TEXT NOT NULL REFERENCES plans(code),
+    trip_version INTEGER NOT NULL,
+    first_worker TEXT NOT NULL REFERENCES workers(code),
+    first_badge TEXT NOT NULL REFERENCES badges(code),
+    first_epoch INTEGER NOT NULL,
+    first_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    second_worker TEXT NOT NULL REFERENCES workers(code),
+    second_badge TEXT NOT NULL REFERENCES badges(code),
+    second_epoch INTEGER NOT NULL,
+    second_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    patient_alias TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    window_end INTEGER NOT NULL CHECK(window_end > window_start),
+    registered_at INTEGER NOT NULL,
+    registrar TEXT NOT NULL REFERENCES workers(code),
+    state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','consumed','void')),
+    fact_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX offline_grant_trip_stage_idx ON offline_grants(trip,stage);
+CREATE INDEX offline_grant_registrar_idx ON offline_grants(registrar);
+CREATE TABLE offline_statements(
+    grant TEXT NOT NULL REFERENCES offline_grants(code),
+    side TEXT NOT NULL CHECK(side IN ('first','second')),
+    badge TEXT NOT NULL REFERENCES badges(code),
+    worker TEXT NOT NULL REFERENCES workers(code),
+    site_at INTEGER NOT NULL,
+    statement TEXT NOT NULL,
+    proof TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    last_received_at INTEGER NOT NULL,
+    report_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(grant,side)
+);
+CREATE INDEX offline_statement_badge_idx ON offline_statements(badge);
+CREATE TABLE offline_cases(
+    grant TEXT PRIMARY KEY REFERENCES offline_grants(code),
+    trip TEXT NOT NULL REFERENCES trips(code),
+    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival')),
+    fact_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('awaiting','accepted','review')),
+    reason TEXT,
+    detail TEXT NOT NULL DEFAULT '{}',
+    first_site_at INTEGER,
+    second_site_at INTEGER,
+    site_at INTEGER,
+    first_received_at INTEGER,
+    second_received_at INTEGER,
+    adjudicated_at INTEGER,
+    receipt_seq INTEGER REFERENCES custody_receipts(seq),
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX offline_case_state_idx ON offline_cases(state,updated_at);
 """
+
+MIGRATION_V1_TO_V2 = [
+    "ALTER TABLE custody_receipts ADD COLUMN source TEXT NOT NULL DEFAULT 'online'",
+    "ALTER TABLE custody_receipts ADD COLUMN site_at INTEGER",
+    "ALTER TABLE custody_receipts ADD COLUMN offline_grant TEXT",
+    """CREATE TABLE offline_grants(
+    code TEXT PRIMARY KEY,
+    trip TEXT NOT NULL REFERENCES trips(code),
+    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival')),
+    plan TEXT NOT NULL REFERENCES plans(code),
+    trip_version INTEGER NOT NULL,
+    first_worker TEXT NOT NULL REFERENCES workers(code),
+    first_badge TEXT NOT NULL REFERENCES badges(code),
+    first_epoch INTEGER NOT NULL,
+    first_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    second_worker TEXT NOT NULL REFERENCES workers(code),
+    second_badge TEXT NOT NULL REFERENCES badges(code),
+    second_epoch INTEGER NOT NULL,
+    second_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    patient_alias TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    window_end INTEGER NOT NULL CHECK(window_end > window_start),
+    registered_at INTEGER NOT NULL,
+    registrar TEXT NOT NULL REFERENCES workers(code),
+    state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','consumed','void')),
+    fact_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+)""",
+    "CREATE INDEX offline_grant_trip_stage_idx ON offline_grants(trip,stage)",
+    "CREATE INDEX offline_grant_registrar_idx ON offline_grants(registrar)",
+    """CREATE TABLE offline_statements(
+    grant TEXT NOT NULL REFERENCES offline_grants(code),
+    side TEXT NOT NULL CHECK(side IN ('first','second')),
+    badge TEXT NOT NULL REFERENCES badges(code),
+    worker TEXT NOT NULL REFERENCES workers(code),
+    site_at INTEGER NOT NULL,
+    statement TEXT NOT NULL,
+    proof TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    last_received_at INTEGER NOT NULL,
+    report_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(grant,side)
+)""",
+    "CREATE INDEX offline_statement_badge_idx ON offline_statements(badge)",
+    """CREATE TABLE offline_cases(
+    grant TEXT PRIMARY KEY REFERENCES offline_grants(code),
+    trip TEXT NOT NULL REFERENCES trips(code),
+    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival')),
+    fact_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('awaiting','accepted','review')),
+    reason TEXT,
+    detail TEXT NOT NULL DEFAULT '{}',
+    first_site_at INTEGER,
+    second_site_at INTEGER,
+    site_at INTEGER,
+    first_received_at INTEGER,
+    second_received_at INTEGER,
+    adjudicated_at INTEGER,
+    receipt_seq INTEGER REFERENCES custody_receipts(seq),
+    updated_at INTEGER NOT NULL
+)""",
+    "CREATE INDEX offline_case_state_idx ON offline_cases(state,updated_at)",
+]
 
 
 class Database:
@@ -225,7 +348,7 @@ class Database:
             cx.execute("PRAGMA journal_mode = WAL")
             cx.execute("BEGIN IMMEDIATE")
             version = cx.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, SCHEMA_VERSION, SCHEMA_VERSION - 1):
                 raise RuntimeError("无法打开未知数据库版本")
             if version == 0:
                 statement = ""
@@ -236,6 +359,10 @@ class Database:
                         statement = ""
                 if statement.strip():
                     raise RuntimeError("数据库结构有未结束的语句")
+                cx.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version == SCHEMA_VERSION - 1:
+                for statement in MIGRATION_V1_TO_V2:
+                    cx.execute(statement)
                 cx.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             cx.commit()
         finally:

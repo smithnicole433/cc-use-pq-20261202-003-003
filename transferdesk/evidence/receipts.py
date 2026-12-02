@@ -17,11 +17,30 @@ def record(cx, now, ceremony, trip, identity, to_employer):
     return row
 
 
+def record_offline(cx, now, grant, trip, to_employer, site_at):
+    """离线双边证明裁决通过后写入同一份冻结回执，保留现场与中心两个时刻。"""
+    row = cx.execute(
+        """INSERT INTO custody_receipts(ceremony,trip,plan,stage,first_worker,first_badge,first_certificate,
+                  second_worker,second_badge,second_certificate,sender,destination,carrier,
+                  from_employer,to_employer,old_version,new_version,transferred_at,
+                  source,site_at,offline_grant)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'offline',?,?) RETURNING *""",
+        (grant["code"], trip["code"], grant["plan"], grant["stage"],
+         grant["first_worker"], grant["first_badge"], grant["first_certificate"],
+         grant["second_worker"], grant["second_badge"], grant["second_certificate"],
+         trip["sender"], trip["destination"], trip["carrier"], trip["custody_org"],
+         to_employer, trip["version"], trip["version"] + 1, now, site_at, grant["code"]),
+    ).fetchone()
+    return row
+
+
 def render(row, identity):
     base = {key: row[key] for key in (
         "seq", "ceremony", "trip", "plan", "stage", "first_worker", "second_worker",
         "from_employer", "to_employer", "old_version", "new_version", "transferred_at",
+        "source", "site_at", "offline_grant",
     )}
+    base["confirmed_at"] = row["transferred_at"]
     if identity.role == "auditor":
         for key in ("first_certificate", "second_certificate"):
             base[key] = row[key]

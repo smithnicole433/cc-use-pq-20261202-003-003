@@ -7,6 +7,9 @@ import time
 from .contract import Fault, clash, fingerprint, identifier, integer, obj, reject, unauthenticated
 from .credentials import proof, registry, report
 from .evidence import integrity, views
+from .offline import adjudicate as offline_adjudicate
+from .offline import grants as offline_grants
+from .offline import views as offline_views
 from .transfers import custody, dispatch, orders, oversight
 
 
@@ -14,6 +17,7 @@ from .transfers import custody, dispatch, orders, oversight
 class Command:
     operation: object
     write: bool = True
+    with_master: bool = False
 
 
 COMMANDS = {
@@ -28,6 +32,11 @@ COMMANDS = {
     "confirm-custody": Command(custody.finish),
     "abort-custody": Command(custody.abort),
     "review-trip": Command(oversight.inspect_trip),
+    "register-offline": Command(offline_grants.register),
+    "report-offline": Command(offline_adjudicate.report, with_master=True),
+    "list-offline-grants": Command(offline_views.list_grants, write=False),
+    "list-offline-cases": Command(offline_views.list_cases, write=False),
+    "view-offline": Command(offline_views.view, write=False),
     "view-trip": Command(views.inspect_trip, write=False),
     "list-trips": Command(views.list_trips, write=False),
     "list-receipts": Command(views.list_receipts, write=False),
@@ -89,10 +98,14 @@ class Gateway:
             raise issue
         return result
 
-    @staticmethod
-    def apply(cx, now, actor, command, request_id, digest, body):
-        if not command.write:
+    def apply(self, cx, now, actor, command, request_id, digest, body):
+        def run_operation():
+            if command.with_master:
+                return command.operation(cx, now, actor, body, self.master)
             return command.operation(cx, now, actor, body)
+
+        if not command.write:
+            return run_operation()
         previous = cx.execute(
             "SELECT digest,result FROM actions WHERE worker=? AND identifier=?", (actor.worker, request_id),
         ).fetchone()
@@ -100,7 +113,7 @@ class Gateway:
             if previous["digest"] != digest:
                 clash("request_reused", "请求编号已用于其他内容")
             return json.loads(previous["result"])
-        result = command.operation(cx, now, actor, body)
+        result = run_operation()
         cx.execute(
             "INSERT INTO actions(worker,identifier,digest,result,decided_at) VALUES(?,?,?,?,?)",
             (actor.worker, request_id, digest, json.dumps(result, ensure_ascii=False, allow_nan=False), now),
